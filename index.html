@@ -1605,7 +1605,8 @@
     padding: 11px 13px;
     font-size: calc(13px * var(--fs, 1));
     font-family: 'Noto Sans KR', sans-serif;
-    resize: vertical;
+    resize: none;
+    overflow: hidden;
     min-height: 54px;
   }
   .next-note-field textarea:focus{ outline:none; border-color: var(--brass); }
@@ -5172,7 +5173,7 @@
         <div class="earnings-stat-subtext" id="trainerEarningsWeekSessionCount"></div>
       </div>
       <div class="employer-stat-box">
-        <div class="employer-stat-label">이번 달</div>
+        <div class="employer-stat-label" id="trainerEarningsMonthStatLabel">이번 달</div>
         <div class="earnings-stat-value" id="trainerEarningsMonthValue">0<span class="earnings-stat-unit">원</span></div>
         <div class="earnings-stat-subtext" id="trainerEarningsMonthSessionCount"></div>
       </div>
@@ -5779,7 +5780,7 @@ document.addEventListener('click', (ev) => {
 });
 
 /* 이 앱의 버전. 코드가 바뀔 때마다 올려준다: 큰 변화는 앞자리(major), 작은 변화는 뒷자리(patch)를 올린다. */
-const APP_VERSION = '2.72.54';
+const APP_VERSION = '2.72.57';
 function renderAppVersionLabels(){
   const el = document.getElementById('appVersionLabel');
   if(el) el.textContent = `버전 ${APP_VERSION}`;
@@ -6144,6 +6145,12 @@ const entryWeekCountBadge = document.getElementById('entryWeekCountBadge');
 const entryDateInput = document.getElementById('entryDateInput');
 const entryDateDisplay = document.getElementById('entryDateDisplay');
 const nextNoteInput = document.getElementById('nextNoteInput');
+/* 하단 메모란: 줄이 늘어나면 칸도 같이 늘어난다 */
+function autoGrowNextNote(){
+  nextNoteInput.style.height = 'auto';
+  if(nextNoteInput.scrollHeight > 0) nextNoteInput.style.height = nextNoteInput.scrollHeight + 2 + 'px';
+}
+nextNoteInput.addEventListener('input', autoGrowNextNote);
 const prevNoteBanner = document.getElementById('prevNoteBanner');
 const prevNoteMain = document.querySelector('.prev-note-main');
 const prevNoteText = document.getElementById('prevNoteText');
@@ -9830,6 +9837,11 @@ async function renderDayDetail(){
     return;
   }
   const entries = sortEntriesByOrder(currentLogs.filter(e => e.date === selectedDetailDate));
+  if(entries.length){
+    const dateAtStart = selectedDetailDate;
+    await prefetchApplicablePinned(entries);
+    if(selectedDetailDate !== dateAtStart) return;
+  }
 
   const member = members.find(m => m.id === currentMemberId);
   const isFemale = member && member.gender === 'F';
@@ -9941,7 +9953,7 @@ async function renderDayDetail(){
           <p class="log-entry-name ${plain ? 'log-entry-name-plain' : ''} ${partPillHtml(e) ? 'has-part' : ''}" ${plain ? '' : `style="color:${c}"`}><span class="log-entry-name-text">${e.locked ? '🔒 ' : ''}${escapeHtml(e.exercise)}</span>${partPillHtml(e)}</p>
           <div class="log-entry-stats">${statsLine(e)}</div>
           ${oneTimeTextOf(e) ? `<div class="log-entry-memo">${formatMemoForDisplay(oneTimeTextOf(e))}</div>` : ''}
-          ${pinnedTextOf(e) ? `<div class="log-entry-memo">📌 ${formatMemoForDisplay(pinnedTextOf(e))}</div>` : ''}
+          ${(pinnedTextOf(e) || applicablePinnedText(e)) ? `<div class="log-entry-memo">📌 ${formatMemoForDisplay(pinnedTextOf(e) || applicablePinnedText(e))}</div>` : ''}
           ${comp ? `<div class="log-entry-compare ${compClass}">${comp.arrow} 지난 기록 대비 ${metricLabel(comp.type)} ${formatMetricDiff(comp.type, comp.diff)}</div>` : ''}
         </div>
         ${canEdit ? `<button class="log-del" data-logdel="${e.id}" title="기록 삭제">×</button>` : ''}
@@ -10588,6 +10600,7 @@ function openEntryForm(){
   entryDateInput.value = todayStr();
   renderEntryDateDisplay();
   nextNoteInput.value = '';
+  autoGrowNextNote();
   refreshPrevNoteBanner();
   resetBlocks();
   if(!isViewingAsTrainer && !isAdmin()){
@@ -10650,6 +10663,9 @@ async function editEntry(entryId){
   refreshEntryTimeDisplays();
 
   nextNoteInput.value = (dayEntries[0] && dayEntries[0].nextNote) || '';
+  autoGrowNextNote();
+  requestAnimationFrame(autoGrowNextNote);
+  setTimeout(autoGrowNextNote, 150);
 
   entryTrainerToggles.style.display = isViewingAsTrainer ? 'flex' : 'none';
   const firstEntry = dayEntries[0];
@@ -10973,9 +10989,34 @@ async function findPinnedExerciseMemo(exerciseName, beforeDate){
     return null;
   }
 }
+/* 달력 상세보기·일지 보내기용: 그 날 일지에 직접 적힌 고정 메모가 없는 종목에 대해, 같은 종목의 이전 날짜 고정 메모를
+   찾아 보여준다. 조회는 비동기라 결과를 캐시에 담아 두고, 화면 그리기/메시지 만들기는 캐시를 읽는다. */
+const applicablePinnedCache = new Map();
+function applicablePinnedKey(e){
+  return `${currentMemberId}|${computeExerciseKey(e.exercise || '')}|${e.date}`;
+}
+function applicablePinnedText(e){
+  if(!e || pinnedTextOf(e)) return '';
+  return applicablePinnedCache.get(applicablePinnedKey(e)) || '';
+}
+async function prefetchApplicablePinned(entries){
+  const todo = new Map();
+  (entries || []).forEach(e => {
+    if(!e || !e.exercise || pinnedTextOf(e)) return;
+    const k = applicablePinnedKey(e);
+    if(!applicablePinnedCache.has(k) && !todo.has(k)) todo.set(k, e);
+  });
+  await Promise.all([...todo.entries()].map(async ([k, e]) => {
+    try{
+      const info = await findPinnedExerciseMemo(e.exercise, e.date);
+      applicablePinnedCache.set(k, info ? pinnedTextOf(info.latest) : '');
+    }catch(err){ /* 조회 실패 시 캐시하지 않는다 (다음에 다시 시도) */ }
+  }));
+}
 /* 고정 메모가 적힌 원래 일지 문서에 직접 반영한다(수정/고정해제). 성공하면 화면에 올라와 있는 복사본도 같이 맞춘다. */
 async function updatePinnedSourceEntry(entry, fields){
   await withTimeout(logsCollection(currentMemberId).doc(entry.id).update(fields), 12000);
+  applicablePinnedCache.clear();
   Object.assign(entry, fields);
   const cached = currentLogs.find(e => e.id === entry.id);
   if(cached) Object.assign(cached, fields);
@@ -11112,7 +11153,7 @@ function buildDayText(dateStr, groupEntries){
     const compText = comparisonTextLocal(e, dateStr);
     if(compText) lines.push(`  ${compText}`);
 
-    [oneTimeTextOf(e), pinnedTextOf(e)].forEach((memoText, memoIdx) => {
+    [oneTimeTextOf(e), pinnedTextOf(e) || applicablePinnedText(e)].forEach((memoText, memoIdx) => {
       if(!memoText) return;
       lines.push('');
       memoText.split('\n').forEach(line => {
@@ -11193,6 +11234,7 @@ function showCopyToast(message, persistent){
 /* 클립보드에만 복사한다 (공유 창은 안 띄움) — '운동 종료' 때처럼 화면 흐름이 안 끊기고
    바로 달력으로 돌아가야 하는 경우에 쓴다 */
 async function copyDateToClipboardOnly(dateStr, groupEntries){
+  await prefetchApplicablePinned(groupEntries || currentLogs.filter(e => e.date === dateStr));
   const text = buildDayText(dateStr, groupEntries);
   try{
     await navigator.clipboard.writeText(text);
@@ -11207,6 +11249,7 @@ async function copyDateToClipboardOnly(dateStr, groupEntries){
    기기가 지원하면(iOS/안드로이드 모두 대부분 지원) 운영체제의 공유 창을 바로 띄운다 —
    카카오톡, 메시지, 메일 등으로 바로 보낼 수 있게. 지원 안 하거나 실패하면 클립보드 복사로 대체한다. */
 async function copyDateToClipboard(dateStr, groupEntries){
+  await prefetchApplicablePinned(groupEntries || currentLogs.filter(e => e.date === dateStr));
   const text = buildDayText(dateStr, groupEntries);
 
   if(navigator.share){
@@ -11526,7 +11569,7 @@ async function addLogEntry(opts){
       recordMode: mode,
       setRows,
       memo: block.querySelector('.stat-memo').value.trim(),
-      pinnedMemo: block.querySelector('.stat-memo-pinned').value.trim(),
+      pinnedMemo: (applicablePinnedCache.clear(), block.querySelector('.stat-memo-pinned').value.trim()),
       memoPinned: false, // 예전 방식 표시. 이제는 pinnedMemo 칸으로 따로 저장한다
       ptTotal: sessionPtTotal,
       sessionNo: (() => {
@@ -14785,6 +14828,15 @@ const trainerEarningsTodayValue = document.getElementById('trainerEarningsTodayV
 const trainerEarningsTodaySessionCount = document.getElementById('trainerEarningsTodaySessionCount');
 const trainerEarningsWeekSessionCount = document.getElementById('trainerEarningsWeekSessionCount');
 const trainerEarningsMonthSessionCount = document.getElementById('trainerEarningsMonthSessionCount');
+const trainerEarningsMonthStatLabel = document.getElementById('trainerEarningsMonthStatLabel');
+// 보고 있는 달에 맞는 이름: 이번 달 → '이번 달', 한 달 전 → '지난 달', 그 이전 → 'N월'
+function earningsMonthLabelFor(viewDate){
+  const now = new Date();
+  const diff = (viewDate.getFullYear() - now.getFullYear()) * 12 + (viewDate.getMonth() - now.getMonth());
+  if(diff === 0) return '이번 달';
+  if(diff === -1) return '지난 달';
+  return `${viewDate.getMonth() + 1}월`;
+}
 const trainerEarningsWeekValue = document.getElementById('trainerEarningsWeekValue');
 const trainerEarningsMonthValue = document.getElementById('trainerEarningsMonthValue');
 const trainerEarningsMissingNotice = document.getElementById('trainerEarningsMissingNotice');
@@ -14836,6 +14888,7 @@ function showTrainerEarningsView(trainerUid, { trainerName, returnTo, monthOffse
   trainerEarningsWeekSessionCount.textContent = '';
   trainerEarningsMonthValue.innerHTML = `0<span class="earnings-stat-unit">원</span>`;
   trainerEarningsMonthSessionCount.textContent = '';
+  trainerEarningsMonthStatLabel.textContent = earningsMonthLabelFor(trainerEarningsViewDate);
   trainerEarningsCalendarGrid.innerHTML = '';
   trainerEarningsLastData = null;
   trainerEarningsSearchInput.value = ''; // 다른 트레이너 화면을 열 때 이전 검색어가 남아있지 않게
@@ -14931,7 +14984,9 @@ async function loadTrainerEarningsCore(){
     trainerEarningsWeekValue.innerHTML = `${formatWon(data.weekTotal)}<span class="earnings-stat-unit">원</span>`;
     trainerEarningsWeekSessionCount.textContent = data.weekSessionCount > 0 ? `이번 주 ${data.weekSessionCount}개 수업` : '';
     trainerEarningsMonthValue.innerHTML = `${formatWon(data.monthTotal)}<span class="earnings-stat-unit">원</span>`;
-    trainerEarningsMonthSessionCount.textContent = data.monthSessionCount > 0 ? `이번 달 ${data.monthSessionCount}개 수업` : '';
+    const earningsMonthName = earningsMonthLabelFor(requestViewDate);
+    trainerEarningsMonthStatLabel.textContent = earningsMonthName;
+    trainerEarningsMonthSessionCount.textContent = data.monthSessionCount > 0 ? `${earningsMonthName} ${data.monthSessionCount}개 수업` : '';
 
     if(data.missingRateCount > 0){
       trainerEarningsMissingText.textContent = `수업료 미등록 ${data.missingRateCount}회 — 0원으로 계산됐어요.`;
